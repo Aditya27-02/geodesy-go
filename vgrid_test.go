@@ -3,6 +3,7 @@ package geodesy_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -339,5 +340,37 @@ func TestGridMap(t *testing.T) {
 	cancel()
 	if _, err := m.VerticalGrid(done, "vgrid_regional.gtx", nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("a cancelled read: %v", err)
+	}
+}
+
+// Synthetic VERTCON-style grid from #57. Reference heights supplied there:
+// PROJ 9.7.1, cct -d 9 +proj=vgridshift +grids=./test.gtx +multiplier=0.001
+// with longitude, latitude, 0, 0 as input and the buffer below as test.gtx.
+func TestGTXScaledNodes(t *testing.T) {
+	var buf bytes.Buffer
+	for _, data := range []any{[4]float64{40, -112, .05, .05}, [2]int32{3, 3}, [9]float32{900, 950, 1010, 980, 1020, 1100, 1050, 1200, 1700}} {
+		if err := binary.Write(&buf, binary.BigEndian, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grid, err := geo.ReadGTX(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shift := geo.VerticalShift{Grids: []*geo.VerticalGrid{grid}, Multiplier: .001}
+	for _, pt := range []struct{ lon, lat, height float64 }{
+		{-111.99, 40.01, .9256}, {-111.96, 40.02, .9688}, {-111.94, 40.04, 1.0212}, {-111.92, 40.08, 1.3272},
+	} {
+		got, err := shift.Forward(pt.lon, pt.lat, 0)
+		if err != nil || math.IsNaN(got) || math.Abs(got-pt.height) > 1e-9 {
+			t.Errorf("(%g, %g): got %g, %v, want %g", pt.lon, pt.lat, got, err, pt.height)
+		}
+	}
+	if _, err := grid.Value(-111.92, 40.08); !errors.Is(err, geo.ErrOutsideDomain) {
+		t.Errorf("unscaled lookup: got %v, want ErrOutsideDomain", err)
+	}
+	shift.Multiplier = -1
+	if _, err := shift.Forward(-111.92, 40.08, 0); !errors.Is(err, geo.ErrOutsideDomain) {
+		t.Errorf("negative multiplier: got %v, want ErrOutsideDomain", err)
 	}
 }
