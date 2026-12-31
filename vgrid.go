@@ -21,7 +21,7 @@ type VerticalGrid struct {
 	resX, resY               float64
 	width, height            int
 	values                   []float32 // row by row from the south; NaN at nodes without data
-	gtx                      bool      // GTX has a missing-data threshold in metres.
+	largest                  float64   // the largest magnitude in a GTX grid, whose values have a limit (see ReadGTX); 0 in other grids
 }
 
 // NewVerticalGrid returns a grid of width × height values (metres), given
@@ -66,9 +66,13 @@ const gtxPiece = 1 << 14
 
 // ReadGTX reads a grid in the GTX format of NOAA's VDatum, which PROJ reads
 // too (egm96_15.gtx, say). As PROJ does, it moves a grid that starts at
-// 180°E or beyond by 360°. The raw marker -88.8888 is always missing.
-// A node beyond ±1000 metres is also missing after applying the shift
-// multiplier. Value uses a multiplier of 1.
+// 180°E or beyond by 360°, and takes -88.8888 for missing data, and values
+// beyond ±1000 m. That limit applies after the Multiplier of a VerticalShift,
+// so a grid in millimetres, such as VERTCON's, can hold more than 1000. Value
+// has no multiplier and takes the values for metres.
+//
+// 9999 is missing data with any Multiplier. VERTCON marks the nodes without
+// data with it, which PROJ shifts by 9.999 m.
 //
 // It reads the values 64 KiB at a time and makes room for them as they
 // arrive, so a file shorter than its header claims fails with
@@ -92,6 +96,7 @@ func ReadGTX(r io.Reader) (*VerticalGrid, error) {
 	// up to it.
 	n := int(h.Rows) * int(h.Cols)
 	piece := make([]byte, 4*min(n, gtxPiece))
+	largest := 0.0
 	values := make([]float32, 0, min(n, gtxPiece))
 	for len(values) < n {
 		if len(values) == cap(values) {
@@ -108,8 +113,10 @@ func ReadGTX(r io.Reader) (*VerticalGrid, error) {
 		}
 		for i := 0; i < len(b); i += 4 {
 			v := math.Float32frombits(binary.BigEndian.Uint32(b[i:]))
-			if v == -88.8888 {
+			if v == -88.8888 || v == 9999 {
 				v = float32(math.NaN())
+			} else if a := math.Abs(float64(v)); a > largest {
+				largest = a
 			}
 			values = append(values, v)
 		}
@@ -118,7 +125,7 @@ func ReadGTX(r io.Reader) (*VerticalGrid, error) {
 	if err != nil {
 		return nil, err
 	}
-	g.gtx = true
+	g.largest = largest
 	return g, nil
 }
 
@@ -222,6 +229,8 @@ func (g *VerticalGrid) Value(lon, lat float64) (float64, error) {
 	return g.value(lon*degToRad, lat*degToRad, 1)
 }
 
+// value returns the grid's value at a point (radians), from the nodes that
+// have data in a shift with this multiplier.
 func (g *VerticalGrid) value(lam, phi, multiplier float64) (float64, error) {
 	if math.IsNaN(lam) || math.IsNaN(phi) || !g.contains(lam, phi) {
 		return 0, fmt.Errorf("%w: (%v, %v) is outside the vertical grid", ErrOutsideDomain, lam*radToDeg, phi*radToDeg)
@@ -250,6 +259,8 @@ func (g *VerticalGrid) value(lam, phi, multiplier float64) (float64, error) {
 		}
 	}
 	xy := x * y
+	// Most grids hold no value beyond the limit of GTX, and then no node does.
+	limited := math.Abs(g.largest*multiplier) > 1000
 	var value, total float64
 	valid := 0
 	for _, n := range [4]struct {
@@ -257,7 +268,7 @@ func (g *VerticalGrid) value(lam, phi, multiplier float64) (float64, error) {
 		w    float64
 	}{{ix, iy, 1 - x - y + xy}, {ix2, iy, x - xy}, {ix, iy2, y - xy}, {ix2, iy2, xy}} {
 		v := float64(g.values[n.j*g.width+n.i])
-		if !math.IsNaN(v) && !(g.gtx && math.Abs(v*multiplier) > 1000) {
+		if !math.IsNaN(v) && !(limited && math.Abs(v*multiplier) > 1000) {
 			value += v * n.w
 			total += n.w
 			valid++
